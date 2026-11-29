@@ -1,10 +1,10 @@
 import { launch } from "@cloudflare/playwright";
 
-const revision = "telegram-playwright-sniffer-v9";
+const revision = "telegram-reels-prod-v10";
 const username = "bmepulsetech";
 const defaultReelCode = "DgVDf0so3jU";
 const shortcode = /^[\w-]{5,32}$/;
-const waiting = "⏳ در حال بررسی…";
+const waiting = "⏳ در حال دریافت آمار…";
 const reelUrl = code => `https://www.instagram.com/reel/${code}/`;
 const stamp = () => new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
   dateStyle: "short", timeStyle: "short", timeZone: "Asia/Tehran"
@@ -25,7 +25,14 @@ function parseCookies(cookieStr) {
   }).filter(c => c.name && c.value);
 }
 
-// استخراج بازگشتی آیتم‌های ریلز (کد، ویو، لایک، کامنت، کاور) و تعداد کل پست‌ها از هر JSON شبکه
+function cleanTitle(text, fallbackIndex) {
+  if (!text) return `ریلز شماره ${fallbackIndex}`;
+  const firstLine = text.split(/\r?\n/)[0].replace(/#\S+/g, "").trim();
+  if (!firstLine) return `ریلز شماره ${fallbackIndex}`;
+  return firstLine.length > 38 ? firstLine.slice(0, 36) + "…" : firstLine;
+}
+
+// استخراج بازگشتی آیتم‌های ریلز (کد، ویو، لایک، کامنت، کاور، کپشن) و تعداد کل پست‌ها
 function extractFromJson(obj, itemsMap, meta) {
   if (!obj || typeof obj !== "object") return;
 
@@ -34,7 +41,6 @@ function extractFromJson(obj, itemsMap, meta) {
     return;
   }
 
-  // پیدا کردن تعداد کل پست‌های پیج
   if (typeof obj.media_count === "number" && obj.username === username) {
     meta.totalPosts = obj.media_count;
   }
@@ -42,13 +48,13 @@ function extractFromJson(obj, itemsMap, meta) {
     meta.totalPosts = obj.edge_owner_to_timeline_media.count;
   }
 
-  // پیدا کردن اطلاعات یک ریلز/پست
   const media = obj.media || obj;
   if (typeof media.code === "string" && shortcode.test(media.code)) {
     const views = media.play_count ?? media.view_count ?? media.video_view_count ?? null;
     const likes = media.like_count ?? media.edge_media_preview_like?.count ?? null;
     const comments = media.comment_count ?? media.edge_media_to_comment?.count ?? null;
     const cover = media.image_versions2?.candidates?.[0]?.url || media.display_url || null;
+    const captionText = media.caption?.text ?? media.edge_media_to_caption?.edges?.[0]?.node?.text ?? null;
 
     if (views !== null || cover) {
       const prev = itemsMap.get(media.code) || { code: media.code };
@@ -57,7 +63,8 @@ function extractFromJson(obj, itemsMap, meta) {
         views: views ?? prev.views ?? null,
         likes: likes ?? prev.likes ?? null,
         comments: comments ?? prev.comments ?? null,
-        cover: cover || prev.cover || null
+        cover: cover || prev.cover || null,
+        captionText: captionText || prev.captionText || null
       });
     }
   }
@@ -67,9 +74,9 @@ function extractFromJson(obj, itemsMap, meta) {
   }
 }
 
-// ۱. باز کردن تب ریلز با مرورگر واقعی و شنود JSONهای شبکه (دقیقاً مثل رفتار انسان)
+// دریافت کامل لیست تب ریلزها با مرورگر و شنود شبکه
 async function fetchReelsTab(env, origin, force = false) {
-  const key = new Request(new URL("/cache/reels_sniffer_v9", origin));
+  const key = new Request(new URL("/cache/reels_sniffer_v10", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
   if (!force && old && Date.now() - old.at < 60000) return old;
@@ -93,7 +100,6 @@ async function fetchReelsTab(env, origin, force = false) {
     const itemsMap = new Map();
     const meta = { totalPosts: old?.totalPosts ?? null };
 
-    // شنود تمام پاسخ‌های GraphQL و API در پس‌زمینه مرورگر
     page.on("response", async response => {
       try {
         const url = response.url();
@@ -111,11 +117,10 @@ async function fetchReelsTab(env, origin, force = false) {
       } catch {}
     });
 
-    // گام اول: باز کردن صفحه ریلز تکی برای گرم کردن نشست (چون همیشه HTTP 200 می‌دهد)
+    // گرم کردن نشست با صفحه ریلز
     const step1 = await page.goto(reelUrl(defaultReelCode), { waitUntil: "domcontentloaded", timeout: 20000 });
     diagnostic.status = step1?.status() ?? null;
 
-    // بستن پاپ‌آپ کوکی یا لاگین احتمالی
     const declineBtn = page.getByRole("button", { name: /Decline optional cookies/i });
     if (await declineBtn.isVisible().catch(() => false)) {
       await declineBtn.click({ timeout: 1500 }).catch(() => {});
@@ -125,21 +130,18 @@ async function fetchReelsTab(env, origin, force = false) {
       await closeBtn.click({ timeout: 1500 }).catch(() => {});
     }
 
-    // گام دوم: رفتن به تب ریلز پیج از داخل همان سشن
+    // باز کردن تب ریلز پیج
     const step2 = await page.goto(`https://www.instagram.com/${username}/reels/`, {
       waitUntil: "domcontentloaded",
       timeout: 20000
     });
     if (step2) diagnostic.status = step2.status();
 
-    // صبر برای لود شدن گرید ریلزها در DOM
     await page.locator('main a[href*="/reel/"]').first()
       .waitFor({ state: "attached", timeout: 12000 }).catch(() => {});
 
-    // کمی صبر برای تکمیل درخواست‌های GraphQL پس‌زمینه
     await page.waitForTimeout(2500);
 
-    // گام سوم: خواندن اطلاعات از روی خود صفحه (DOM) به عنوان مکمل داده‌های شبکه
     const domData = await page.evaluate(() => {
       const links = Array.from(document.querySelectorAll('main a[href*="/reel/"]'));
       const cards = links.map(a => {
@@ -147,12 +149,12 @@ async function fetchReelsTab(env, origin, force = false) {
         const code = href.match(/\/reel\/([\w-]+)/)?.[1] || null;
         const img = a.querySelector("img");
         const cover = img?.src?.startsWith("https://") ? img.src : null;
+        const alt = img?.getAttribute("alt") || null;
         const text = (a.innerText || "").trim();
         const viewMatch = text.match(/([\d,.]+(?:\s?[KMB])?)/i);
-        return { code, cover, viewsText: viewMatch?.[1] || null };
+        return { code, cover, alt, viewsText: viewMatch?.[1] || null };
       }).filter(c => c.code);
 
-      // خواندن تعداد کل پست‌ها از بالای پروفایل
       const bodyText = document.body.innerText || "";
       const postsMatch = bodyText.match(/([\d,.]+[KMB]?)\s*(?:posts|پست)/i);
       return {
@@ -165,7 +167,6 @@ async function fetchReelsTab(env, origin, force = false) {
       meta.totalPosts = domData.totalPostsText;
     }
 
-    // ادغام داده‌های DOM و داده‌های دقیق JSON شبکه به ترتیب نمایش در تب ریلز
     const orderedItems = [];
     const seen = new Set();
 
@@ -173,9 +174,11 @@ async function fetchReelsTab(env, origin, force = false) {
       if (seen.has(domCard.code)) continue;
       seen.add(domCard.code);
       const net = itemsMap.get(domCard.code) || {};
+      const idx = orderedItems.length + 1;
       orderedItems.push({
         code: domCard.code,
-        index: orderedItems.length + 1,
+        index: idx,
+        title: cleanTitle(net.captionText || domCard.alt, idx),
         views: net.views ?? domCard.viewsText ?? null,
         likes: net.likes ?? null,
         comments: net.comments ?? null,
@@ -183,13 +186,14 @@ async function fetchReelsTab(env, origin, force = false) {
       });
     }
 
-    // اگر آیتمی در شبکه بود که در DOM اول نبود
     for (const [code, net] of itemsMap.entries()) {
       if (seen.has(code)) continue;
       seen.add(code);
+      const idx = orderedItems.length + 1;
       orderedItems.push({
         code,
-        index: orderedItems.length + 1,
+        index: idx,
+        title: cleanTitle(net.captionText, idx),
         views: net.views ?? null,
         likes: net.likes ?? null,
         comments: net.comments ?? null,
@@ -198,7 +202,7 @@ async function fetchReelsTab(env, origin, force = false) {
     }
 
     if (!orderedItems.length) {
-      throw new Error(`No reels loaded (HTTP ${diagnostic.status}, captured: ${diagnostic.capturedResponses})`);
+      throw new Error(`No reels loaded (HTTP ${diagnostic.status})`);
     }
 
     const value = {
@@ -221,11 +225,9 @@ async function fetchReelsTab(env, origin, force = false) {
   }
 }
 
-// ۲. دریافت سریع لایک، کامنت و کاور از صفحه تکی ریلز (بدون نیاز به مرورگر)
+// دریافت سریع آمار تکمیلی از صفحه تکی ریلز (در صورت نبودن لایک/کامنت در JSON)
 async function detail(code, origin, cookie) {
-  const key = new Request(new URL(`/cache/reel_v9/${code}`, origin));
-  const diagnostic = { status: null, description: false, image: false, counts: false, error: null };
-
+  const key = new Request(new URL(`/cache/reel_v10/${code}`, origin));
   try {
     const response = await fetch(reelUrl(code), {
       headers: {
@@ -240,12 +242,7 @@ async function detail(code, origin, cookie) {
       signal: AbortSignal.timeout(8000)
     });
 
-    diagnostic.status = response.status;
-    if (!response.ok) {
-      diagnostic.error = `http_${response.status}`;
-      throw new Error("Reel unavailable");
-    }
-
+    if (!response.ok) throw new Error("Reel unavailable");
     const html = await response.text();
 
     let description = "";
@@ -264,10 +261,6 @@ async function detail(code, origin, cookie) {
       .arrayBuffer();
 
     const match = description.match(/([\d,.]+[KMB]?) likes?, ([\d,.]+[KMB]?) comments?/i);
-    diagnostic.description = Boolean(description);
-    diagnostic.image = Boolean(cover);
-    diagnostic.counts = Boolean(match);
-
     const data = {
       likes: match?.[1] ?? null,
       comments: match?.[2] ?? null,
@@ -278,11 +271,10 @@ async function detail(code, origin, cookie) {
     if (match || cover) {
       await caches.default.put(key, Response.json(data, { headers: { "Cache-Control": "max-age=86400" } }));
     }
-    return { ...data, diagnostic };
-  } catch (error) {
-    diagnostic.error ??= error.message.slice(0, 60);
+    return data;
+  } catch {
     const old = await caches.default.match(key).catch(() => null);
-    return { ...(old ? { ...await old.json(), stale: true } : {}), diagnostic };
+    return old ? { ...await old.json(), stale: true } : {};
   }
 }
 
@@ -297,20 +289,7 @@ async function tg(env, method, params) {
   if (!data.ok && !data.description?.includes("message is not modified")) {
     throw new Error(`${method}: ${data.error_code}`);
   }
-}
-
-const cb = (text, callback_data) => ({ text, callback_data });
-function buttons(code, previous, next) {
-  const nav = [];
-  if (previous) nav.push(cb("قبلی", `p:${previous}`));
-  if (next) nav.push(cb("بعدی", `p:${next}`));
-  return {
-    inline_keyboard: [
-      [cb("استعلام / به‌روزرسانی", `s:${code}`)],
-      ...(nav.length ? [nav] : []),
-      [{ text: "باز کردن ریلز", url: reelUrl(code) }]
-    ]
-  };
+  return data;
 }
 
 function formatNumber(num) {
@@ -319,155 +298,269 @@ function formatNumber(num) {
   return num;
 }
 
-async function card(env, origin, chat, message, code) {
-  const data = await fetchReelsTab(env, origin);
-  const items = data.items;
-  if (!items.length) {
-    return tg(env, "sendMessage", { chat_id: chat, text: "فهرست ریلز موقتاً در دسترس نیست. دوباره تلاش کنید." });
+const cb = (text, callback_data) => ({ text, callback_data });
+
+// ساخت دکمه‌های زیر کارت هر ریلز
+function reelButtons(code, previous, next, includeBackToList = false) {
+  const rows = [
+    [cb("🔄 به‌روزرسانی آمار", `s:${code}`)]
+  ];
+  const nav = [];
+  if (previous) nav.push(cb("⬅️ قبلی", `p:${previous}`));
+  if (next) nav.push(cb("بعدی ➡️", `p:${next}`));
+  if (nav.length) rows.push(nav);
+  if (includeBackToList) {
+    rows.push([cb("📋 بازگشت به لیست ریلزها", "list:0")]);
   }
-  const index = Math.max(0, items.findIndex(item => item.code === code));
-  const item = items[index];
-  const caption = `ریلز ${index + 1} از ${items.length}${data.totalPosts ? ` (کل پست‌های پیج: ${data.totalPosts})` : ""}${data.stale ? "\n(اطلاعات از حافظه موقت)" : ""}`;
-  const target = { chat_id: chat, reply_markup: buttons(item.code, items[index - 1]?.code, items[index + 1]?.code) };
-  if (message) {
-    return tg(env, "editMessageMedia", {
-      ...target,
-      message_id: message,
-      media: { type: "photo", media: item.cover, caption }
-    });
-  }
-  return tg(env, "sendPhoto", { ...target, photo: item.cover, caption });
+  rows.push([{ text: "🔗 مشاهده در اینستاگرام", url: reelUrl(code) }]);
+  return { inline_keyboard: rows };
 }
 
-async function report(env, origin, code, target, markup, showWaiting) {
-  const params = { ...target, reply_markup: markup || buttons(code) };
-  if (showWaiting) await tg(env, "editMessageCaption", { ...params, caption: waiting }).catch(() => {});
-
-  const cookie = env.INSTAGRAM_COOKIE?.trim();
-  const [reelsData, postData] = await Promise.all([
-    fetchReelsTab(env, origin),
-    detail(code, origin, cookie)
-  ]);
-
-  const item = reelsData.items.find(entry => entry.code === code);
+// ساخت متن آمار کامل یک ریلز
+function buildStatsCaption(item, totalReels, totalPosts, fallbackPost = {}) {
   const views = item?.views ?? null;
-  const likes = item?.likes ?? postData.likes ?? null;
-  const comments = item?.comments ?? postData.comments ?? null;
+  const likes = item?.likes ?? fallbackPost.likes ?? null;
+  const comments = item?.comments ?? fallbackPost.comments ?? null;
 
-  const posText = item?.index
-    ? `🎬 ریلز ${item.index} از ${reelsData.items.length}`
-    : `🎬 تعداد ریلزها: ${reelsData.items.length}`;
-  const totalPostsText = reelsData.totalPosts ? ` · کل پست‌ها: ${reelsData.totalPosts}` : "";
-
-  const caption = [
-    `${posText}${totalPostsText}`,
-    `👁 بازدید: ${formatNumber(views)}`,
-    `❤️ لایک: ${formatNumber(likes)}`,
-    `💬 کامنت: ${formatNumber(comments)}`,
-    `🕒 ${stamp()} · تهران`
-  ].join("\n");
-
-  return tg(env, "editMessageCaption", { ...params, caption });
-}
-
-async function testReel(env, origin, chat) {
-  const code = defaultReelCode;
-  const cookie = env.INSTAGRAM_COOKIE?.trim();
-
-  const [postRes, reelsRes] = await Promise.allSettled([
-    detail(code, origin, cookie),
-    fetchReelsTab(env, origin, true)
-  ]);
-
-  const post = postRes.status === "fulfilled" ? postRes.value : {};
-  const reels = reelsRes.status === "fulfilled" ? reelsRes.value : { items: [] };
-  const item = reels.items.find(entry => entry.code === code);
-
-  const views = item?.views ?? null;
-  const likes = item?.likes ?? post.likes ?? null;
-  const comments = item?.comments ?? post.comments ?? null;
-
+  const titleLine = item?.title ? `🎬 **${item.title}**` : null;
   const posLine = item?.index
-    ? `🎬 جایگاه در تب ریلز: ریلز ${item.index} از ${reels.items.length}`
-    : `🎬 تب ریلز: ${reels.items.length} ریلز دریافت شد`;
-  const postsLine = `📊 کل پست‌های پیج: ${reels.totalPosts ?? "نامشخص"}`;
+    ? `📍 جایگاه در تب ریلز: ریلز ${item.index} از ${totalReels}`
+    : `📍 تعداد ریلزهای تب: ${totalReels}`;
+  const postsLine = totalPosts != null ? `📊 کل پست‌های پیج: ${totalPosts}` : null;
 
-  const debug = post.diagnostic || {};
-  const rDebug = reels.diagnostic || {};
-
-  const caption = [
-    "تست ریلز آموزش IMED",
+  return [
+    titleLine,
     posLine,
     postsLine,
     `👁 بازدید: ${formatNumber(views)}`,
     `❤️ لایک: ${formatNumber(likes)}`,
     `💬 کامنت: ${formatNumber(comments)}`,
-    `🕒 زمان بررسی: ${stamp()} · تهران`,
-    reelUrl(code),
-    `🔎 پست: HTTP ${debug.status ?? "-"} · مرورگر تب ریلز: HTTP ${rDebug.status ?? "-"} (JSON: ${rDebug.capturedResponses ?? 0})`,
-    rDebug.error ? `⚠️ خطای تب ریلز: ${rDebug.error}` : null,
-    debug.error ? `⚠️ خطای پست: ${debug.error}` : null
+    `🕒 زمان بررسی: ${stamp()} · تهران`
   ].filter(Boolean).join("\n");
+}
 
-  const cover = post.cover || item?.cover;
-  if (cover) {
+// ارسال یا ویرایش لیست شیشه‌ای ریلزها در چت خصوصی
+async function sendReelsList(env, origin, chatId, messageId = null, forceRefresh = false) {
+  if (messageId) {
+    await tg(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text: "⏳ در حال دریافت لیست ریلزهای پیج BME PulseTech..."
+    }).catch(() => {});
+  }
+
+  const data = await fetchReelsTab(env, origin, forceRefresh);
+  const items = data.items;
+
+  if (!items.length) {
+    const text = "❌ دریافت لیست ریلزها موقتاً با خطا مواجه شد. لطفاً چند لحظه بعد دوباره امتحان کنید.";
+    if (messageId) return tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text });
+    return tg(env, "sendMessage", { chat_id: chatId, text });
+  }
+
+  const keyboard = items.map(item => [
+    cb(`${item.index}. ${item.title} (👁 ${formatNumber(item.views)})`, `p:${item.code}`)
+  ]);
+  keyboard.push([cb("🔄 بروزرسانی کل لیست", "list:1")]);
+
+  const text = [
+    `🎬 **لیست ریلزهای پیج @${username}**`,
+    `📊 کل پست‌های پیج: ${data.totalPosts ?? "-"} · تعداد ریلزها: ${items.length}`,
+    "",
+    "👇 برای مشاهده کاور و آمار دقیق، یکی از ریلزها را انتخاب کنید:"
+  ].join("\n");
+
+  const payload = {
+    chat_id: chatId,
+    text,
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: keyboard }
+  };
+
+  if (messageId) {
+    return tg(env, "editMessageText", { ...payload, message_id: messageId }).catch(() =>
+      tg(env, "sendMessage", payload)
+    );
+  }
+  return tg(env, "sendMessage", payload);
+}
+
+// نمایش کارت کاور + مشخصات ریلز انتخاب‌شده از لیست شیشه‌ای
+async function showReelCard(env, origin, chatId, messageId, code) {
+  const data = await fetchReelsTab(env, origin);
+  const items = data.items;
+  if (!items.length) {
+    return tg(env, "sendMessage", { chat_id: chatId, text: "فهرست ریلز موقتاً در دسترس نیست. دستور /reels را بزنید." });
+  }
+
+  const index = Math.max(0, items.findIndex(item => item.code === code));
+  const item = items[index];
+  const cookie = env.INSTAGRAM_COOKIE?.trim();
+  const fallbackPost = (item.likes == null || item.comments == null)
+    ? await detail(item.code, origin, cookie)
+    : {};
+
+  const caption = buildStatsCaption(item, items.length, data.totalPosts, fallbackPost);
+  const markup = reelButtons(item.code, items[index - 1]?.code, items[index + 1]?.code, true);
+
+  if (messageId) {
+    // اگر پیام قبلی متن (لیست) بوده، حذفش می‌کنیم و عکس کاور را می‌فرستیم؛ اگر عکس بوده ویرایشش می‌کنیم
     try {
-      await tg(env, "sendPhoto", { chat_id: chat, photo: cover, caption });
-      return;
+      return await tg(env, "editMessageMedia", {
+        chat_id: chatId,
+        message_id: messageId,
+        media: { type: "photo", media: item.cover, caption, parse_mode: "Markdown" },
+        reply_markup: markup
+      });
     } catch {
-      console.warn("Telegram could not send the reel cover");
+      await tg(env, "deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => {});
     }
   }
-  return tg(env, "sendMessage", { chat_id: chat, text: caption });
+
+  return tg(env, "sendPhoto", {
+    chat_id: chatId,
+    photo: item.cover,
+    caption,
+    parse_mode: "Markdown",
+    reply_markup: markup
+  });
+}
+
+// بروزرسانی آمار یک ریلز (هم در حالت اینلاین و هم در چت خصوصی)
+async function refreshReelStats(env, origin, code, target, isPrivateChat = false) {
+  await tg(env, "editMessageCaption", { ...target, caption: waiting }).catch(() => {});
+
+  const cookie = env.INSTAGRAM_COOKIE?.trim();
+  const [reelsData, postData] = await Promise.all([
+    fetchReelsTab(env, origin, true),
+    detail(code, origin, cookie)
+  ]);
+
+  const items = reelsData.items;
+  const index = items.findIndex(entry => entry.code === code);
+  const item = index >= 0 ? items[index] : { code };
+
+  const caption = buildStatsCaption(item, items.length, reelsData.totalPosts, postData);
+  const markup = isPrivateChat && index >= 0
+    ? reelButtons(code, items[index - 1]?.code, items[index + 1]?.code, true)
+    : reelButtons(code);
+
+  return tg(env, "editMessageCaption", {
+    ...target,
+    caption,
+    parse_mode: "Markdown",
+    reply_markup: markup
+  });
 }
 
 async function dispatch(env, origin, update) {
+  // ۱. حالت اینلاین (تایپ @tsgerambot در هر چت)
   const query = update.inline_query;
   if (query) {
-    const { items } = await fetchReelsTab(env, origin);
-    const results = items.slice(0, 50).map(({ code, cover }) => ({
+    const { items, totalPosts } = await fetchReelsTab(env, origin);
+    const q = (query.query || "").trim().toLowerCase();
+    const filtered = q
+      ? items.filter(i => i.title.toLowerCase().includes(q) || i.code.toLowerCase().includes(q))
+      : items;
+
+    const results = filtered.slice(0, 50).map(item => ({
       type: "photo",
-      id: code,
-      photo_url: cover,
-      thumbnail_url: cover,
-      caption: waiting,
-      reply_markup: buttons(code)
+      id: item.code,
+      photo_url: item.cover,
+      thumbnail_url: item.cover,
+      title: `${item.index}. ${item.title}`,
+      description: `👁 ${formatNumber(item.views)} · ❤️ ${formatNumber(item.likes)} · 💬 ${formatNumber(item.comments)}`,
+      caption: buildStatsCaption(item, items.length, totalPosts),
+      parse_mode: "Markdown",
+      reply_markup: reelButtons(item.code)
     }));
+
     return tg(env, "answerInlineQuery", {
       inline_query_id: query.id,
       results,
-      cache_time: 0,
+      cache_time: 10,
       is_personal: true,
-      ...(!results.length ? { button: { text: "فهرست ریلز موقتاً در دسترس نیست", start_parameter: "reels" } } : {})
+      ...(!results.length ? { button: { text: "دریافت لیست ریلزها در ربات", start_parameter: "reels" } } : {})
     });
   }
 
+  // وقتی کاربر یک ریلز اینلاین را انتخاب کرد، اگر لایک/کامنتش ناقص بود بلافاصله تکمیل شود
   const chosen = update.chosen_inline_result;
   if (chosen?.inline_message_id && shortcode.test(chosen.result_id)) {
-    return report(env, origin, chosen.result_id, { inline_message_id: chosen.inline_message_id });
+    const data = await fetchReelsTab(env, origin);
+    const item = data.items.find(i => i.code === chosen.result_id);
+    if (!item || item.likes == null || item.comments == null) {
+      return refreshReelStats(env, origin, chosen.result_id, { inline_message_id: chosen.inline_message_id }, false);
+    }
+    return;
   }
 
+  // ۲. کلیک روی دکمه‌های شیشه‌ای
   const callback = update.callback_query;
   if (callback) {
     await tg(env, "answerCallbackQuery", { callback_query_id: callback.id }).catch(() => {});
-    const [action, code] = (callback.data || "").split(":");
-    if (!shortcode.test(code || "")) return;
+    const [action, param] = (callback.data || "").split(":");
     const message = callback.message;
-    if (action === "p" && message?.chat) return card(env, origin, message.chat.id, message.message_id, code);
+
+    if (action === "list" && message?.chat) {
+      // اگر پیام فعلی عکس کاور بود، حذفش می‌کنیم و لیست شیشه‌ای جدید می‌فرستیم
+      if (message.photo) {
+        await tg(env, "deleteMessage", { chat_id: message.chat.id, message_id: message.message_id }).catch(() => {});
+        return sendReelsList(env, origin, message.chat.id, null, param === "1");
+      }
+      return sendReelsList(env, origin, message.chat.id, message.message_id, param === "1");
+    }
+
+    if (!shortcode.test(param || "")) return;
+
+    if (action === "p" && message?.chat) {
+      return showReelCard(env, origin, message.chat.id, message.message_id, param);
+    }
+
     if (action === "s") {
-      const target = callback.inline_message_id
-        ? { inline_message_id: callback.inline_message_id }
-        : message?.chat ? { chat_id: message.chat.id, message_id: message.message_id } : null;
-      if (target) return report(env, origin, code, target, message?.reply_markup, true);
+      if (callback.inline_message_id) {
+        return refreshReelStats(env, origin, param, { inline_message_id: callback.inline_message_id }, false);
+      }
+      if (message?.chat) {
+        return refreshReelStats(env, origin, param, { chat_id: message.chat.id, message_id: message.message_id }, true);
+      }
     }
   }
 
+  // ۳. پیام‌های متنی داخل چت ربات
   const message = update.message;
-  if (/^\/reel(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) {
-    return testReel(env, origin, message.chat.id);
+  const text = (message?.text || "").trim();
+  if (!message?.chat || !text) return;
+
+  // دستور /reels یا نوشتن کلمه reels / ریلز
+  if (/^(?:\/reels(?:@tsgerambot)?|reels|ریلز)$/i.test(text)) {
+    return sendReelsList(env, origin, message.chat.id);
   }
-  if (/^\/start(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) {
-    return tg(env, "sendMessage", { chat_id: message.chat.id, text: "سلام 👋 ربات وصل است." });
+
+  // دستور /start (شامل حالت استارت از طریق دکمه اینلاین /start reels)
+  if (/^\/start(?:@tsgerambot)?(?:\s+reels)?$/i.test(text)) {
+    if (text.toLowerCase().includes("reels")) {
+      return sendReelsList(env, origin, message.chat.id);
+    }
+    return tg(env, "sendMessage", {
+      chat_id: message.chat.id,
+      text: [
+        "سلام 👋 به ربات آمار ریلزهای **BME PulseTech** خوش آمدید.",
+        "",
+        "🔹 **حالت اول (در هر چت و گروه):**",
+        "نام ربات `@tsgerambot` را تایپ کنید تا لیست ریلزها با کاور باز شود و با انتخاب هرکدام، کاور و آمارش در چت ارسال شود.",
+        "",
+        "🔹 **حالت دوم (در همین چت):**",
+        "کلمه `reels` یا `/reels` را بفرستید تا لیست دکمه‌ای ریلزها برایتان ارسال شود."
+      ].join("\n"),
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [cb("📋 نمایش لیست ریلزها", "list:0")],
+          [{ text: "🔍 تست حالت اینلاین در چت", switch_inline_query_current_chat: "" }]
+        ]
+      }
+    });
   }
 }
 
@@ -493,7 +586,7 @@ export default {
         totalPosts: data.totalPosts,
         reels: data.items.length,
         diagnostic: data.diagnostic,
-        sample: sample && { code: sample.code, index: sample.index, views: sample.views }
+        sample: sample && { code: sample.code, index: sample.index, title: sample.title, views: sample.views }
       });
     }
     if (!env.TELEGRAM_BOT_TOKEN) return new Response(null, { status: 503 });
