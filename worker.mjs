@@ -1,4 +1,4 @@
-const revision = "telegram-api-v3";
+const revision = "telegram-reels-api-v4";
 const username = "bmepulsetech";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -8,17 +8,17 @@ const stamp = () => new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
 }).format(new Date());
 
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
-// شناسه ثابت اپلیکیشن وب اینستاگرام برای درخواست‌های JSON
 const IG_APP_ID = "936619743392459";
 
-function igHeaders(cookie) {
+function baseHeaders(cookie, referer = `https://www.instagram.com/${username}/reels/`) {
   const headers = {
     "User-Agent": BROWSER_UA,
     "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
     "X-IG-App-ID": IG_APP_ID,
     "X-Requested-With": "XMLHttpRequest",
-    "Referer": `https://www.instagram.com/${username}/`
+    "Origin": "https://www.instagram.com",
+    "Referer": referer
   };
   if (cookie) {
     headers["Cookie"] = cookie;
@@ -28,52 +28,105 @@ function igHeaders(cookie) {
   return headers;
 }
 
-// ۱. دریافت اطلاعات پروفایل، تعداد کل پست‌ها و لیست ریلزها با ویو از API سبک اینستاگرام
-async function fetchProfileData(env, origin, force = false) {
-  const key = new Request(new URL("/cache/profile_v3", origin));
+// ۱. استخراج آیدی عددی پیج (user_id) و تعداد کل پست‌ها از HTML پروفایل
+async function getUserInfo(cookie) {
+  const res = await fetch(`https://www.instagram.com/${username}/`, {
+    headers: {
+      "User-Agent": BROWSER_UA,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      ...(cookie ? { "Cookie": cookie } : {})
+    },
+    signal: AbortSignal.timeout(8000)
+  });
+
+  if (!res.ok) throw new Error(`Profile HTML HTTP ${res.status}`);
+  const html = await res.text();
+
+  // پیدا کردن آیدی عددی پیج از سورس صفحه
+  const idMatch = html.match(/"profilePage_(\d+)"/) || html.match(/"user_id":"(\d+)"/);
+  const userId = idMatch?.[1] || null;
+  if (!userId) throw new Error("User ID not found in profile HTML");
+
+  // پیدا کردن تعداد کل پست‌های پیج از متادیتا یا JSON
+  let totalPosts = null;
+  const metaMatch = html.match(/([\d,.]+[KMB]?)\s+Posts/i);
+  if (metaMatch) {
+    totalPosts = metaMatch[1];
+  } else {
+    const jsonCount = html.match(/"edge_owner_to_timeline_media":\{"count":(\d+)/);
+    if (jsonCount) totalPosts = Number(jsonCount[1]);
+  }
+
+  return { userId, totalPosts };
+}
+
+// ۲. دریافت لیست تب ریلزها (شامل ویو، لایک، کامنت و ترتیب ریلز) از API اختصاصی Clips
+async function fetchReelsTab(env, origin, force = false) {
+  const key = new Request(new URL("/cache/reels_tab_v4", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
-  if (!force && old && Date.now() - old.at < 60000) return old;
+  if (!force && old && Date.now() - old.at < 45000) return old;
 
   const cookie = env.INSTAGRAM_COOKIE?.trim();
-  const diagnostic = { status: null, error: null };
+  const diagnostic = { status: null, error: null, userId: null };
 
   try {
-    const apiUrl = `https://www.instagram.com/api/v1/users/web_profile_info/?username=${username}`;
-    const res = await fetch(apiUrl, {
-      headers: igHeaders(cookie),
-      signal: AbortSignal.timeout(8000)
-    });
-    diagnostic.status = res.status;
+    const { userId, totalPosts } = await getUserInfo(cookie);
+    diagnostic.userId = userId;
 
-    if (!res.ok) {
-      throw new Error(`Profile API HTTP ${res.status}`);
+    // دریافت ریلزهای پیج (تا ۵۰ ریلز اول برای پیدا کردن دقیق شماره ریلز)
+    let items = [];
+    let maxId = null;
+    let pageCount = 0;
+
+    while (pageCount < 3) {
+      const body = new URLSearchParams({
+        target_user_id: userId,
+        page_size: "24",
+        include_feed_video: "true"
+      });
+      if (maxId) body.set("max_id", maxId);
+
+      const res = await fetch("https://www.instagram.com/api/v1/clips/user/", {
+        method: "POST",
+        headers: {
+          ...baseHeaders(cookie),
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(8000)
+      });
+
+      diagnostic.status = res.status;
+      if (!res.ok) throw new Error(`Clips API HTTP ${res.status}`);
+
+      const json = await res.json();
+      const rawItems = json?.items || [];
+
+      for (const entry of rawItems) {
+        const media = entry.media || entry;
+        if (!media?.code) continue;
+        items.push({
+          code: media.code,
+          index: items.length + 1, // شماره ریلز در تب ریلز از جدیدترین
+          views: media.play_count ?? media.view_count ?? null,
+          likes: media.like_count ?? null,
+          comments: media.comment_count ?? null,
+          cover: media.image_versions2?.candidates?.[0]?.url || null
+        });
+      }
+
+      const paging = json?.paging_info;
+      if (!paging?.more_available || !paging?.max_id) break;
+      maxId = paging.max_id;
+      pageCount++;
     }
-
-    const json = await res.json();
-    const user = json?.data?.user;
-    if (!user) throw new Error("User data missing in API response");
-
-    const totalPosts = user.edge_owner_to_timeline_media?.count ?? 0;
-    const edges = user.edge_owner_to_timeline_media?.edges ?? [];
-
-    // استخراج پست‌ها و ریلزها به ترتیب از جدیدترین (شماره ۱) به قدیمی‌تر
-    const items = edges.map((edge, idx) => {
-      const node = edge.node;
-      return {
-        code: node.shortcode,
-        index: idx + 1, // شماره پست از جدیدترین
-        isVideo: node.is_video,
-        views: node.video_view_count ?? node.play_count ?? null,
-        likes: node.edge_liked_by?.count ?? node.edge_media_preview_like?.count ?? null,
-        comments: node.edge_media_to_comment?.count ?? null,
-        cover: node.display_url || node.thumbnail_src
-      };
-    });
 
     const value = {
       items,
       totalPosts,
+      totalReelsFetched: items.length,
       at: Date.now(),
       label: stamp(),
       diagnostic
@@ -89,84 +142,61 @@ async function fetchProfileData(env, origin, force = false) {
   }
 }
 
-// ۲. دریافت آمار دقیق یک پست/ریلز خاص (لایک، کامنت، ویو) حتی اگر جزو ۱۲ پست اول پروفایل نباشد
-async function fetchPostMetrics(code, origin, cookie) {
-  const key = new Request(new URL(`/cache/post_v3/${code}`, origin));
+// ۳. دریافت لایک و کامنت از صفحه تکی ریلز با HTMLRewriter (دقیق و تضمینی)
+async function detail(code, origin, cookie) {
+  const key = new Request(new URL(`/cache/reel_v4/${code}`, origin));
   const diagnostic = { status: null, description: false, image: false, counts: false, error: null };
 
   try {
-    // تلاش اول: گرفتن JSON اختصاصی پست برای دسترسی به تعداد ویو (video_view_count / play_count)
-    const infoUrl = `https://www.instagram.com/reel/${code}/?__a=1&__d=dis`;
-    const res = await fetch(infoUrl, {
-      headers: igHeaders(cookie),
-      signal: AbortSignal.timeout(8000)
-    });
-    diagnostic.status = res.status;
-
-    if (res.ok) {
-      const contentType = res.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        const json = await res.json();
-        const media = json?.items?.[0] || json?.graphql?.shortcode_media;
-        if (media) {
-          const likes = media.like_count ?? media.edge_media_preview_like?.count ?? null;
-          const comments = media.comment_count ?? media.edge_media_to_comment?.count ?? null;
-          const views = media.play_count ?? media.view_count ?? media.video_view_count ?? null;
-          const cover = media.image_versions2?.candidates?.[0]?.url || media.display_url || null;
-
-          diagnostic.counts = likes !== null || views !== null;
-          diagnostic.image = Boolean(cover);
-
-          const data = { likes, comments, views, cover, label: stamp(), diagnostic };
-          await caches.default.put(key, Response.json(data, { headers: { "Cache-Control": "max-age=86400" } }));
-          return data;
-        }
-      }
-    }
-
-    // تلاش دوم (پشتیبان): خواندن متادیتای HTML صفحه پست (همان روشی که الان لایک و کامنت را داد)
-    const htmlRes = await fetch(reelUrl(code), {
+    const response = await fetch(reelUrl(code), {
       headers: {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
         ...(cookie ? { "Cookie": cookie } : {})
       },
       signal: AbortSignal.timeout(8000)
     });
-    diagnostic.status = htmlRes.status;
 
-    if (!htmlRes.ok) {
-      diagnostic.error = `http_${htmlRes.status}`;
-      throw new Error("Reel page HTTP error");
+    diagnostic.status = response.status;
+    if (!response.ok) {
+      diagnostic.error = `http_${response.status}`;
+      throw new Error("Reel unavailable");
     }
 
-    const html = await htmlRes.text();
-    const descMatch = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
-    const imgMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
-    const description = descMatch?.[1] || "";
-    const cover = imgMatch?.[1]?.replace(/&amp;/g, "&") || null;
+    let description = "";
+    let cover = null;
+    await new HTMLRewriter()
+      .on('meta[property="og:description"]', {
+        element(el) { description = el.getAttribute("content") || ""; }
+      })
+      .on('meta[property="og:image"]', {
+        element(el) {
+          const val = el.getAttribute("content");
+          if (val?.startsWith("https://")) cover = val;
+        }
+      })
+      .transform(response).arrayBuffer();
 
-    // جستجوی تعداد ویو داخل اسکریپت‌های JSON درون صفحه HTML
-    const viewMatch = html.match(/"(?:play_count|video_view_count|view_count)"\s*:\s*(\d+)/);
-    const views = viewMatch ? Number(viewMatch[1]) : null;
-
-    const countsMatch = description.match(/([\d,.]+[KMB]?) likes?, ([\d,.]+[KMB]?) comments?/i);
+    const match = description.match(/([\d,.]+[KMB]?) likes?, ([\d,.]+[KMB]?) comments?/i);
     diagnostic.description = Boolean(description);
     diagnostic.image = Boolean(cover);
-    diagnostic.counts = Boolean(countsMatch);
+    diagnostic.counts = Boolean(match);
 
     const data = {
-      likes: countsMatch?.[1] ?? null,
-      comments: countsMatch?.[2] ?? null,
-      views,
+      likes: match?.[1] ?? null,
+      comments: match?.[2] ?? null,
       cover,
-      label: stamp(),
-      diagnostic
+      label: stamp()
     };
 
-    await caches.default.put(key, Response.json(data, { headers: { "Cache-Control": "max-age=86400" } }));
-    return data;
+    if (match || cover) {
+      await caches.default.put(key, Response.json(data, { headers: { "Cache-Control": "max-age=86400" } }));
+    }
+    return { ...data, diagnostic };
   } catch (error) {
     diagnostic.error ??= error.message.slice(0, 60);
     const old = await caches.default.match(key).catch(() => null);
@@ -208,15 +238,14 @@ function formatNumber(num) {
 }
 
 async function card(env, origin, chat, message, code) {
-  const data = await fetchProfileData(env, origin);
+  const data = await fetchReelsTab(env, origin);
   const items = data.items;
   if (!items.length) {
-    return tg(env, "sendMessage", { chat_id: chat, text: "فهرست پست‌ها موقتاً در دسترس نیست. دوباره تلاش کنید." });
+    return tg(env, "sendMessage", { chat_id: chat, text: "فهرست ریلز موقتاً در دسترس نیست. دوباره تلاش کنید." });
   }
   const index = Math.max(0, items.findIndex(item => item.code === code));
   const item = items[index];
-  const total = data.totalPosts || items.length;
-  const caption = `پست ${index + 1} از ${total}${data.stale ? "\n(اطلاعات از حافظه موقت)" : ""}`;
+  const caption = `ریلز ${index + 1} از ${items.length}${data.totalPosts ? ` (کل پست‌های پیج: ${data.totalPosts})` : ""}${data.stale ? "\n(اطلاعات از حافظه موقت)" : ""}`;
   const target = { chat_id: chat, reply_markup: buttons(item.code, items[index - 1]?.code, items[index + 1]?.code) };
   if (message) {
     return tg(env, "editMessageMedia", {
@@ -233,29 +262,28 @@ async function report(env, origin, code, target, markup, showWaiting) {
   if (showWaiting) await tg(env, "editMessageCaption", { ...params, caption: waiting }).catch(() => {});
 
   const cookie = env.INSTAGRAM_COOKIE?.trim();
-  const [profileData, postMetrics] = await Promise.all([
-    fetchProfileData(env, origin),
-    fetchPostMetrics(code, origin, cookie)
+  const [reelsData, postData] = await Promise.all([
+    fetchReelsTab(env, origin),
+    detail(code, origin, cookie)
   ]);
 
-  const item = profileData.items.find(entry => entry.code === code);
-  const views = postMetrics.views ?? item?.views ?? null;
-  const likes = postMetrics.likes ?? item?.likes ?? null;
-  const comments = postMetrics.comments ?? item?.comments ?? null;
+  const item = reelsData.items.find(entry => entry.code === code);
+  const views = item?.views ?? null;
+  const likes = item?.likes ?? postData.likes ?? null;
+  const comments = item?.comments ?? postData.comments ?? null;
 
-  const postPos = item?.index && profileData.totalPosts
-    ? `📌 پست ${item.index} از ${profileData.totalPosts}`
-    : profileData.totalPosts
-      ? `📊 کل پست‌های پیج: ${profileData.totalPosts}`
-      : null;
+  const posText = item?.index
+    ? `🎬 ریلز ${item.index} از ${reelsData.items.length}`
+    : `🎬 تعداد ریلزهای بررسی‌شده: ${reelsData.items.length}`;
+  const totalPostsText = reelsData.totalPosts ? ` · کل پست‌ها: ${reelsData.totalPosts}` : "";
 
   const caption = [
-    postPos,
+    `${posText}${totalPostsText}`,
     `👁 بازدید: ${formatNumber(views)}`,
     `❤️ لایک: ${formatNumber(likes)}`,
     `💬 کامنت: ${formatNumber(comments)}`,
     `🕒 ${stamp()} · تهران`
-  ].filter(Boolean).join("\n");
+  ].join("\n");
 
   return tg(env, "editMessageCaption", { ...params, caption });
 }
@@ -265,38 +293,38 @@ async function testReel(env, origin, chat) {
   const cookie = env.INSTAGRAM_COOKIE?.trim();
   if (!cookie) return tg(env, "sendMessage", { chat_id: chat, text: "کوکی نشست اینستاگرام تنظیم نشده." });
 
-  const [metricsRes, profileRes] = await Promise.allSettled([
-    fetchPostMetrics(code, origin, cookie),
-    fetchProfileData(env, origin, true)
+  const [postRes, reelsRes] = await Promise.allSettled([
+    detail(code, origin, cookie),
+    fetchReelsTab(env, origin, true)
   ]);
 
-  const post = metricsRes.status === "fulfilled" ? metricsRes.value : {};
-  const prof = profileRes.status === "fulfilled" ? profileRes.value : { items: [] };
-  const item = prof.items.find(entry => entry.code === code);
+  const post = postRes.status === "fulfilled" ? postRes.value : {};
+  const reels = reelsRes.status === "fulfilled" ? reelsRes.value : { items: [] };
+  const item = reels.items.find(entry => entry.code === code);
 
-  const views = post.views ?? item?.views ?? null;
-  const likes = post.likes ?? item?.likes ?? null;
-  const comments = post.comments ?? item?.comments ?? null;
+  const views = item?.views ?? null;
+  const likes = item?.likes ?? post.likes ?? null;
+  const comments = item?.comments ?? post.comments ?? null;
 
-  const postOrderLine = item?.index && prof.totalPosts
-    ? `📌 جایگاه پست: شماره ${item.index} از ${prof.totalPosts} پست`
-    : prof.totalPosts
-      ? `📌 کل پست‌های پیج: ${prof.totalPosts} (این پست در ۱۲ پست آخر نیست)`
-      : `📌 کل پست‌های پیج: نامشخص`;
+  const posLine = item?.index
+    ? `🎬 جایگاه در تب ریلز: ریلز ${item.index} از ${reels.items.length}`
+    : `🎬 تب ریلز: ${reels.items.length} ریلز دریافت شد (این کد در بینشان نبود)`;
+  const postsLine = `📊 کل پست‌های پیج: ${reels.totalPosts ?? "نامشخص"}`;
 
   const debug = post.diagnostic || {};
-  const profDebug = prof.diagnostic || {};
+  const rDebug = reels.diagnostic || {};
 
   const caption = [
     "تست ریلز آموزش IMED",
-    postOrderLine,
+    posLine,
+    postsLine,
     `👁 بازدید: ${formatNumber(views)}`,
     `❤️ لایک: ${formatNumber(likes)}`,
     `💬 کامنت: ${formatNumber(comments)}`,
     `🕒 زمان بررسی: ${stamp()} · تهران`,
     reelUrl(code),
-    `🔎 وضعیت پست: HTTP ${debug.status ?? "-"} · وضعیت پروفایل: HTTP ${profDebug.status ?? "-"}`,
-    profDebug.error ? `⚠️ خطای پروفایل: ${profDebug.error}` : null,
+    `🔎 پست: HTTP ${debug.status ?? "-"} · تب ریلز: HTTP ${rDebug.status ?? "-"}`,
+    rDebug.error ? `⚠️ خطای تب ریلز: ${rDebug.error}` : null,
     debug.error ? `⚠️ خطای پست: ${debug.error}` : null
   ].filter(Boolean).join("\n");
 
@@ -315,7 +343,7 @@ async function testReel(env, origin, chat) {
 async function dispatch(env, origin, update) {
   const query = update.inline_query;
   if (query) {
-    const { items } = await fetchProfileData(env, origin);
+    const { items } = await fetchReelsTab(env, origin);
     const results = items.slice(0, 50).map(({ code, cover }) => ({
       type: "photo",
       id: code,
@@ -329,7 +357,7 @@ async function dispatch(env, origin, update) {
       results,
       cache_time: 0,
       is_personal: true,
-      ...(!results.length ? { button: { text: "فهرست پست‌ها موقتاً در دسترس نیست", start_parameter: "reels" } } : {})
+      ...(!results.length ? { button: { text: "فهرست ریلز موقتاً در دسترس نیست", start_parameter: "reels" } } : {})
     });
   }
 
@@ -376,7 +404,7 @@ export default {
       return new Response(null, { status: 403 });
     }
     if (url.pathname === "/probe") {
-      const data = await fetchProfileData(env, url.origin, true);
+      const data = await fetchReelsTab(env, url.origin, true);
       const sample = data.items.find(item => item.views);
       return Response.json({
         ok: !!sample && !data.stale,
