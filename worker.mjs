@@ -1,4 +1,4 @@
-const revision = "telegram-reels-auth-v6";
+const revision = "telegram-reels-json-v7";
 const username = "bmepulsetech";
 const defaultReelCode = "DgVDf0so3jU";
 const shortcode = /^[\w-]{5,32}$/;
@@ -11,10 +11,10 @@ const stamp = () => new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 const IG_APP_ID = "936619743392459";
 
-function baseHeaders(cookie, referer = "https://www.instagram.com/") {
+function baseHeaders(cookie, referer = `https://www.instagram.com/${username}/reels/`) {
   const headers = {
     "User-Agent": BROWSER_UA,
-    "Accept": "*/*",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "X-IG-App-ID": IG_APP_ID,
     "X-IG-WWW-Claim": "0",
@@ -34,9 +34,9 @@ function baseHeaders(cookie, referer = "https://www.instagram.com/") {
   return headers;
 }
 
-// ۱. دریافت اطلاعات از صفحه تکی ریلز + استخراج ویو و user_id پیج
+// ۱. دریافت اطلاعات از صفحه تکی ریلز (لایک، کامنت، ویو، کاور و user_id پیج)
 async function detail(code, origin, cookie) {
-  const key = new Request(new URL(`/cache/reel_v6/${code}`, origin));
+  const key = new Request(new URL(`/cache/reel_v7/${code}`, origin));
   const diagnostic = { status: null, description: false, image: false, counts: false, error: null };
 
   try {
@@ -81,13 +81,21 @@ async function detail(code, origin, cookie) {
     diagnostic.image = Boolean(cover);
     diagnostic.counts = Boolean(match);
 
-    const viewMatch = html.match(/"(?:play_count|video_view_count|view_count)"\s*:\s*(\d+)/);
+    // جستجوی تعداد ویو در تمام فرمت‌های احتمالی داخل HTML صفحه ریلز
+    const viewMatch =
+      html.match(/"play_count"\s*:\s*(\d+)/) ||
+      html.match(/"video_view_count"\s*:\s*(\d+)/) ||
+      html.match(/"view_count"\s*:\s*(\d+)/) ||
+      html.match(/\\"play_count\\"\s*:\s*(\d+)/) ||
+      html.match(/\\"video_view_count\\"\s*:\s*(\d+)/);
     const views = viewMatch ? Number(viewMatch[1]) : null;
 
+    // استخراج آیدی عددی صاحب پیج
     const ownerMatch =
-      html.match(/"owner":\{"id":"(\d+)"/) ||
-      html.match(/"user":\{"pk":"?(\d+)"?/) ||
-      html.match(/"actorID":"(\d+)"/);
+      html.match(/"owner"\s*:\s*\{"id"\s*:\s*"(\d+)"/) ||
+      html.match(/"user"\s*:\s*\{"pk"\s*:\s*"?(\d+)"?/) ||
+      html.match(/\\"owner\\"\s*:\s*\{\\"id\\"\s*:\s*\\"(\d+)\\"/) ||
+      html.match(/"actorID"\s*:\s*"(\d+)"/);
     const ownerId = ownerMatch?.[1] || null;
 
     const data = {
@@ -110,21 +118,29 @@ async function detail(code, origin, cookie) {
   }
 }
 
+// کمکی برای پارس امن JSON و تشخیص صفحه لاگین/HTML
+async function safeJson(res, label) {
+  const text = await res.text();
+  if (text.trim().startsWith("<")) {
+    const title = text.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim() || "HTML Page";
+    const isLogin = /login|ورود/i.test(text);
+    throw new Error(`${label} returned HTML (${isLogin ? "نیاز به لاگین مجدد کوکی" : title.slice(0, 35)})`);
+  }
+  return JSON.parse(text);
+}
+
 // ۲. دریافت تب ریلزها و تعداد کل پست‌ها
 async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
-  const key = new Request(new URL("/cache/reels_tab_v6", origin));
+  const key = new Request(new URL("/cache/reels_tab_v7", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
   if (!force && old && Date.now() - old.at < 45000) return old;
 
   const cookie = env.INSTAGRAM_COOKIE?.trim();
-  const hasSession = /sessionid=[^;]+/.test(cookie || "");
-  const hasCsrf = /csrftoken=[^;]+/.test(cookie || "");
   const diagnostic = {
     status: null,
     error: null,
-    userId: knownOwnerId || old?.userId || null,
-    cookieCheck: `session:${hasSession ? "OK" : "NO"},csrf:${hasCsrf ? "OK" : "NO"}`
+    userId: knownOwnerId || old?.userId || null
   };
 
   try {
@@ -141,7 +157,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
     let maxId = null;
     let pageCount = 0;
 
-    // دریافت لیست تب ریلز از اندپوینت Clips
+    // روش اصلی: دریافت تب ریلز از Clips API با هدر JSON
     while (pageCount < 3) {
       const body = new URLSearchParams({
         target_user_id: userId,
@@ -153,7 +169,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       const res = await fetch("https://www.instagram.com/api/v1/clips/user/", {
         method: "POST",
         headers: {
-          ...baseHeaders(cookie, `https://www.instagram.com/${username}/reels/`),
+          ...baseHeaders(cookie),
           "Content-Type": "application/x-www-form-urlencoded"
         },
         body: body.toString(),
@@ -161,18 +177,14 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       });
 
       diagnostic.status = res.status;
-      if (res.status === 401) {
-        throw new Error(`Clips API 401 (${diagnostic.cookieCheck} - کوکی منقضی یا ناقص است)`);
-      }
       if (!res.ok) throw new Error(`Clips API HTTP ${res.status}`);
 
-      const json = await res.json();
+      const json = await safeJson(res, "Clips API");
       const rawItems = json?.items || [];
 
       for (const entry of rawItems) {
         const media = entry.media || entry;
         if (!media?.code) continue;
-        // اگر تعداد کل پست‌ها داخل آبجکت user بود همان‌جا برمی‌داریم
         if (totalPosts == null && media.user?.media_count != null) {
           totalPosts = media.user.media_count;
         }
@@ -192,7 +204,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       pageCount++;
     }
 
-    // اگر تعداد کل پست‌ها هنوز مشخص نشده، از فید کاربر می‌گیریم
+    // گرفتن تعداد کل پست‌ها از فید کاربر در صورت نامشخص بودن
     if (totalPosts == null) {
       try {
         const feedRes = await fetch(`https://www.instagram.com/api/v1/feed/user/${userId}/?count=1`, {
@@ -200,7 +212,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
           signal: AbortSignal.timeout(6000)
         });
         if (feedRes.ok) {
-          const feedJson = await feedRes.json();
+          const feedJson = await safeJson(feedRes, "Feed API");
           totalPosts = feedJson?.user?.media_count ?? feedJson?.num_results ?? null;
         }
       } catch {}
@@ -220,7 +232,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
     }));
     return value;
   } catch (error) {
-    diagnostic.error = error.message.slice(0, 90);
+    diagnostic.error = error.message.slice(0, 95);
     return { ...(old || { items: [], totalPosts: null }), stale: true, diagnostic };
   }
 }
