@@ -1,4 +1,4 @@
-const revision = "telegram-reel-diagnostic-v1";
+const revision = "telegram-reel-session-v1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -77,13 +77,19 @@ async function grid(env, origin, force = false) {
   }
 }
 
-async function detail(code, origin) {
+async function detail(code, origin, cookie) {
   const key = new Request(new URL(`/cache/reel/${code}`, origin));
   const diagnostic = {status:null, description:false, image:false, counts:false, error:null};
   try {
-    const response = await fetch(reelUrl(code), {signal: AbortSignal.timeout(6500)});
+    const response = await fetch(reelUrl(code), {
+      signal: AbortSignal.timeout(6500),
+      ...(cookie ? {headers: {Cookie: cookie}, redirect: "manual"} : {})
+    });
     diagnostic.status = response.status;
-    diagnostic.loginRedirect = response.redirected && new URL(response.url).pathname.startsWith("/accounts/login");
+    const location = response.headers.get("Location");
+    const target = location ? new URL(location, reelUrl(code)) :
+      response.redirected ? new URL(response.url) : null;
+    diagnostic.loginRedirect = target ? /^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(target.pathname) : false;
     if (!response.ok) {
       diagnostic.error = "http_error";
       throw new Error("Reel unavailable");
@@ -108,10 +114,11 @@ async function detail(code, origin) {
       throw new Error("Missing post metadata");
     }
     const data = {likes: match?.[1], comments: match?.[2], cover, label: stamp()};
-    await caches.default.put(key, Response.json(data, {headers: {"Cache-Control":"max-age=86400"}}));
+    if (!cookie) await caches.default.put(key, Response.json(data, {headers: {"Cache-Control":"max-age=86400"}}));
     return {...data, diagnostic};
   } catch (error) {
     diagnostic.error ??= error.name;
+    if (cookie) return {diagnostic};
     const old = await caches.default.match(key).catch(() => null);
     return {...(old ? {...await old.json(), stale:true} : {}), diagnostic};
   }
@@ -170,7 +177,9 @@ async function report(env, origin, code, target, markup, showWaiting) {
 
 async function testReel(env, origin, chat) {
   const code = "DgVDf0so3jU";
-  const [metrics, data] = await Promise.allSettled([detail(code, origin), grid(env, origin)]);
+  const cookie = env.INSTAGRAM_COOKIE?.trim();
+  if (!cookie) return tg(env, "sendMessage", {chat_id: chat, text: "کوکی نشست اینستاگرام تنظیم نشده."});
+  const [metrics, data] = await Promise.allSettled([detail(code, origin, cookie), grid(env, origin)]);
   const post = metrics.status === "fulfilled" ? metrics.value : {};
   const list = data.status === "fulfilled" ? data.value : {items: []};
   const item = list.items.find(entry => entry.code === code);
@@ -187,9 +196,10 @@ async function testReel(env, origin, chat) {
     `🕒 زمان بررسی ${stamp()} · تهران`,
     reelUrl(code),
     `🔎 صفحهٔ پست · HTTP ${debug.status ?? "بدون پاسخ"} · og:description ${yesNo(debug.description)} · og:image ${yesNo(debug.image)}`,
+    debug.loginRedirect ? "نشست اینستاگرام نیاز به ورود یا تأیید مجدد دارد." : null,
     `آمار در متادیتا ${yesNo(debug.counts)} · انتقال به ورود ${debug.loginRedirect ? "بله" : "خیر"}`,
     `لینک‌های تب ریلز ${gridLinks}${debug.error ? ` · خطا ${debug.error}` : ""}`
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   const cover = post.cover || item?.cover;
   if (cover) {
     try {
