@@ -172,6 +172,10 @@ export default {
     if (request.method === "GET" && url.pathname === "/") return Response.json({ok:true, bot:"tsgerambot"});
     if (request.method !== "POST" || !["/probe", "/webhook"].includes(url.pathname)) return new Response(null, {status:404});
     if (!env.TELEGRAM_WEBHOOK_SECRET || request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) {
+      console.warn("probe_auth",
+  !env.TELEGRAM_WEBHOOK_SECRET ? "secret_missing" :
+  !request.headers.has("X-Telegram-Bot-Api-Secret-Token") ? "header_missing" :
+  "secret_mismatch");
       return new Response(null, {status:403});
     }
     if (url.pathname === "/probe") {
