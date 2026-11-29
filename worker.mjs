@@ -48,9 +48,12 @@ async function grid(env, origin, force = false) {
     const html = await env.BROWSER.quickAction("content", {
       url: profile,
       gotoOptions: {waitUntil: "domcontentloaded", timeout: 9000},
-      waitForSelector: {selector: 'main a[href*="/reel/"] [aria-label="View Count Icon"]', timeout: 6500}
+      waitForTimeout: 4000
     });
-    if (!html.ok) throw new Error(`Browser Run HTTP ${html.status}`);
+    if (!html.ok) {
+      const detail = (await html.text()).slice(0, 400);
+      throw new Error(`Browser Run HTTP ${html.status}: ${detail}`);
+    }
     const items = await readGrid(await html.text());
     if (!items.length || !items.some(item => item.views)) throw new Error("No reel cards with views");
     const value = {items, at: Date.now(), label: stamp()};
@@ -173,9 +176,9 @@ export default {
     if (request.method !== "POST" || !["/probe", "/webhook"].includes(url.pathname)) return new Response(null, {status:404});
     if (!env.TELEGRAM_WEBHOOK_SECRET || request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) {
       console.warn("probe_auth",
-  !env.TELEGRAM_WEBHOOK_SECRET ? "secret_missing" :
-  !request.headers.has("X-Telegram-Bot-Api-Secret-Token") ? "header_missing" :
-  "secret_mismatch");
+        !env.TELEGRAM_WEBHOOK_SECRET ? "secret_missing" :
+        !request.headers.has("X-Telegram-Bot-Api-Secret-Token") ? "header_missing" :
+        "secret_mismatch");
       return new Response(null, {status:403});
     }
     if (url.pathname === "/probe") {
