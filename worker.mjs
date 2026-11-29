@@ -48,7 +48,7 @@ async function grid(env, origin, force = false) {
     const html = await env.BROWSER.quickAction("content", {
       url: profile,
       gotoOptions: {waitUntil: "domcontentloaded", timeout: 9000},
-      waitForTimeout: 4000
+      waitForTimeout: 8000
     });
     if (!html.ok) {
       const detail = (await html.text()).slice(0, 400);
