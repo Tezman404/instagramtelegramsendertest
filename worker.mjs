@@ -54,8 +54,19 @@ async function grid(env, origin, force = false) {
       const detail = (await html.text()).slice(0, 400);
       throw new Error(`Browser Run HTTP ${html.status}: ${detail}`);
     }
-    const items = await readGrid(await html.text());
-    if (!items.length || !items.some(item => item.views)) throw new Error("No reel cards with views");
+    const page = await html.text();
+const items = await readGrid(page);
+const withViews = items.filter(item => item.views).length;
+
+if (!withViews) {
+  console.warn("reel_grid_diagnostic", JSON.stringify({
+    title: page.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.slice(0, 120) ?? null,
+    reelLinks: (page.match(/href=["'][^"']*\/reel\/[\w-]+/gi) ?? []).length,
+    cardsWithCover: items.length,
+    cardsWithViews: withViews
+  }));
+  throw new Error("No reel cards with views");
+}
     const value = {items, at: Date.now(), label: stamp()};
     await caches.default.put(key, Response.json(value, {headers: {"Cache-Control":"max-age=86400"}}));
     return value;
