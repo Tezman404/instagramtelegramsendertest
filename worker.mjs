@@ -1,4 +1,6 @@
-const revision = "telegram-reel-redirect-v1";
+import { launch } from "@cloudflare/playwright";
+
+const revision = "telegram-chromium-v1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -40,22 +42,36 @@ async function readGrid(html) {
   });
 }
 
+async function publicReelsHtml(env) {
+  const browser = await launch(env.BROWSER);
+  try {
+    const page = await browser.newPage();
+    const response = await page.goto(profile, {waitUntil: "domcontentloaded", timeout: 12000});
+    if (response && response.status() >= 400) {
+      throw new Error(`Instagram HTTP ${response.status()}`);
+    }
+    if (new URL(page.url()).pathname.startsWith("/accounts/login")) {
+      throw new Error("Instagram requires login");
+    }
+    const optional = page.getByRole("button", {name: "Decline optional cookies"});
+    if (await optional.isVisible()) await optional.click({timeout: 1500});
+    await page.locator('main a[href*="/reel/"] [aria-label="View Count Icon"]')
+      .first().waitFor({state: "attached", timeout: 7500}).catch(error => {
+        if (error.name !== "TimeoutError") throw error;
+      });
+    return await page.content();
+  } finally {
+    await browser.close();
+  }
+}
+
 async function grid(env, origin, force = false) {
   const key = new Request(new URL("/cache/reels", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
   if (!force && old && Date.now() - old.at < 25000) return old;
   try {
-    const html = await env.BROWSER.quickAction("content", {
-      url: profile,
-      gotoOptions: {waitUntil: "domcontentloaded", timeout: 9000},
-      waitForTimeout: 4000
-    });
-    if (!html.ok) {
-      const detail = (await html.text()).slice(0, 400);
-      throw new Error(`Browser Run HTTP ${html.status}: ${detail}`);
-    }
-    const page = await html.text();
+    const page = await publicReelsHtml(env);
     const items = await readGrid(page);
     const cardsWithViews = items.filter(item => item.views !== null).length;
     if (!cardsWithViews) {
