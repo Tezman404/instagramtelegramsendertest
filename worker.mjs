@@ -1,6 +1,6 @@
 import { launch } from "@cloudflare/playwright";
 
-const revision = "telegram-chromium-v1";
+const revision = "telegram-chromium-session-v1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -42,16 +42,39 @@ async function readGrid(html) {
   });
 }
 
+function instagramSession(env) {
+  return env.INSTAGRAM_COOKIE?.match(/(?:^|;\s*)sessionid=([^;\s]+)/)?.[1];
+}
+
+function instagramGate(url) {
+  const {hostname, pathname} = new URL(url);
+  if (hostname !== "www.instagram.com") return "unexpected_destination";
+  if (/^\/(?:challenge|checkpoint)(?:\/|$)/i.test(pathname)) return "verification_required";
+  if (/^\/accounts\/(?:login|onetap)(?:\/|$)/i.test(pathname)) return "login_required";
+  return null;
+}
+
 async function publicReelsHtml(env) {
+  const session = instagramSession(env);
+  if (!session) throw new Error("session_missing");
   const browser = await launch(env.BROWSER);
   try {
-    const page = await browser.newPage();
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{
+        name: "sessionid",
+        value: session,
+        url: "https://www.instagram.com/"
+      }]);
+    } catch {
+      throw new Error("session_setup_failed");
+    }
+    const page = await context.newPage();
     const response = await page.goto(profile, {waitUntil: "domcontentloaded", timeout: 12000});
+    const initialGate = instagramGate(page.url());
+    if (initialGate) throw new Error(initialGate);
     if (response && response.status() >= 400) {
       throw new Error(`Instagram HTTP ${response.status()}`);
-    }
-    if (new URL(page.url()).pathname.startsWith("/accounts/login")) {
-      throw new Error("Instagram requires login");
     }
     const optional = page.getByRole("button", {name: "Decline optional cookies"});
     if (await optional.isVisible()) await optional.click({timeout: 1500});
@@ -59,6 +82,8 @@ async function publicReelsHtml(env) {
       .first().waitFor({state: "attached", timeout: 7500}).catch(error => {
         if (error.name !== "TimeoutError") throw error;
       });
+    const finalGate = instagramGate(page.url());
+    if (finalGate) throw new Error(finalGate);
     return await page.content();
   } finally {
     await browser.close();
@@ -66,7 +91,7 @@ async function publicReelsHtml(env) {
 }
 
 async function grid(env, origin, force = false) {
-  const key = new Request(new URL("/cache/reels", origin));
+  const key = new Request(new URL("/cache/reels-session-v1", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
   if (!force && old && Date.now() - old.at < 25000) return old;
@@ -88,8 +113,12 @@ async function grid(env, origin, force = false) {
     await caches.default.put(key, Response.json(value, {headers: {"Cache-Control":"max-age=86400"}}));
     return value;
   } catch (error) {
-    console.warn("Public grid unavailable", error.message);
-    return {...(old || {items: []}), stale: true, diagnostic: {error: "browser_run_failed"}};
+    const known = ["session_missing", "session_setup_failed", "unexpected_destination", "login_required", "verification_required"];
+    const failure = known.includes(error.message) ? error.message :
+      /^Instagram HTTP \d{3}$/.test(error.message) ? error.message :
+      error.name === "TimeoutError" ? "browser_timeout" : "browser_run_failed";
+    console.warn("Public grid unavailable", failure);
+    return {...(old || {items: []}), stale: true, diagnostic: {error: failure}};
   }
 }
 
@@ -221,6 +250,11 @@ async function testReel(env, origin, chat) {
   const debug = post.diagnostic || {};
   const yesNo = value => value ? "دارد" : "ندارد";
   const gridLinks = list.diagnostic?.reelLinks ?? (list.items.length || "نامشخص");
+  const statusText = {
+    session_missing: "کوکی نشست اینستاگرام تنظیم نشده.",
+    login_required: "اینستاگرام از Chromium ورود دوباره می‌خواهد.",
+    verification_required: "اینستاگرام تأیید امنیتی می‌خواهد."
+  }[list.diagnostic?.error];
   const caption = [
     "تست ریلز آموزش IMED",
     `👁 بازدید ${count(item?.views, list)}`,
@@ -232,7 +266,8 @@ async function testReel(env, origin, chat) {
     debug.redirectTarget ? `↪ مقصد انتقال ${debug.redirectTarget}${debug.initialStatus ? ` · پاسخ اولیه ${debug.initialStatus}` : ""}` : null,
     debug.loginRedirect ? "نشست اینستاگرام نیاز به ورود یا تأیید مجدد دارد." : null,
     `آمار در متادیتا ${yesNo(debug.counts)} · انتقال به ورود ${debug.loginRedirect ? "بله" : "خیر"}`,
-    `لینک‌های تب ریلز ${gridLinks}${debug.error ? ` · خطا ${debug.error}` : ""}`
+    `لینک‌های تب ریلز ${gridLinks}${list.diagnostic?.error ? ` · خطای Chromium: ${list.diagnostic.error}` : ""}`,
+    statusText
   ].filter(Boolean).join("\n");
   const cover = post.cover || item?.cover;
   if (cover) {
