@@ -1,4 +1,4 @@
-const revision = "telegram-stage-1";
+const revision = "telegram-stage-2";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -83,12 +83,19 @@ async function detail(code, origin) {
     const response = await fetch(reelUrl(code), {signal: AbortSignal.timeout(6500)});
     if (!response.ok) throw new Error("Reel unavailable");
     let description = "";
-    await new HTMLRewriter().on('meta[property="og:description"]', {element(el) {
-      description = el.getAttribute("content") || "";
-    }}).transform(response).arrayBuffer();
+    let cover = null;
+    await new HTMLRewriter()
+      .on('meta[property="og:description"]', {element(el) {
+        description = el.getAttribute("content") || "";
+      }})
+      .on('meta[property="og:image"]', {element(el) {
+        const value = el.getAttribute("content");
+        if (value?.startsWith("https://")) cover = value;
+      }})
+      .transform(response).arrayBuffer();
     const match = description.match(/([\d,.]+) likes?, ([\d,.]+) comments?/i);
-    if (!match) throw new Error("Missing engagement counts");
-    const data = {likes: match[1], comments: match[2], label: stamp()};
+    if (!match && !cover) throw new Error("Missing post metadata");
+    const data = {likes: match?.[1], comments: match?.[2], cover, label: stamp()};
     await caches.default.put(key, Response.json(data, {headers: {"Cache-Control":"max-age=86400"}}));
     return data;
   } catch {
@@ -148,6 +155,34 @@ async function report(env, origin, code, target, markup, showWaiting) {
   return tg(env, "editMessageCaption", {...params, caption});
 }
 
+async function testReel(env, origin, chat) {
+  const code = "DgVDf0so3jU";
+  const [metrics, data] = await Promise.allSettled([detail(code, origin), grid(env, origin)]);
+  const post = metrics.status === "fulfilled" ? metrics.value : {};
+  const list = data.status === "fulfilled" ? data.value : {items: []};
+  const item = list.items.find(entry => entry.code === code);
+  const count = (value, source) => value == null ? "در دسترس نیست" :
+    source.stale ? `${value} · آخرین ثبت ${source.label}` : value;
+  const caption = [
+    "تست ریلز آموزش IMED",
+    `👁 بازدید ${count(item?.views, list)}`,
+    `❤️ لایک ${count(post.likes, post)}`,
+    `💬 کامنت ${count(post.comments, post)}`,
+    `🕒 زمان بررسی ${stamp()} · تهران`,
+    reelUrl(code)
+  ].join("\n");
+  const cover = post.cover || item?.cover;
+  if (cover) {
+    try {
+      await tg(env, "sendPhoto", {chat_id: chat, photo: cover, caption});
+      return;
+    } catch {
+      console.warn("Telegram could not send the reel cover");
+    }
+  }
+  return tg(env, "sendMessage", {chat_id: chat, text: caption});
+}
+
 async function dispatch(env, origin, update) {
   const query = update.inline_query;
   if (query) {
@@ -176,6 +211,9 @@ async function dispatch(env, origin, update) {
     }
   }
   const message = update.message;
+  if (/^\/reel(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) {
+    return testReel(env, origin, message.chat.id);
+  }
   if (/^\/start(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) return tg(env, "sendMessage", {chat_id: message.chat.id, text: "سلام 👋 ربات وصل است."});
 }
 
