@@ -32,29 +32,30 @@ def main():
     secret = Path(__file__).with_name("secret.txt").read_text(encoding="utf-8-sig").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret):
         sys.exit("Invalid webhook secret format.")
-    probe = Request(
-        f"{address.scheme}://{address.netloc}/probe",
-        data=b"",
-        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
-    )
-    try:
-        with urlopen(probe, timeout=90) as response:
-            observation = json.load(response)
-    except HTTPError as error:
-        if error.code == 403:
-            sys.exit("Cloudflare /probe HTTP 403: check that TELEGRAM_WEBHOOK_SECRET is deployed on this Worker and matches the value entered.")
-        sys.exit(f"Cloudflare /probe HTTP {error.code}. Check the Worker deployment and Cloudflare Logs.")
-    except URLError as error:
-        sys.exit(f"Could not reach Cloudflare /probe: {error.reason}")
-    except TimeoutError:
-        sys.exit("Cloudflare /probe timed out. Check Cloudflare Logs.")
-    except ValueError:
-        sys.exit("Cloudflare /probe returned an invalid JSON response.")
-    print("Host Instagram probe:", observation)
-    if not observation.get("ok"):
-        sys.exit("Webhook registration stopped: this host did not return any reel with both views and a cover.")
-    if "--probe-only" in sys.argv:
-        return
+    if "--telegram-only" not in sys.argv or "--probe-only" in sys.argv:
+        probe = Request(
+            f"{address.scheme}://{address.netloc}/probe",
+            data=b"",
+            headers={"X-Telegram-Bot-Api-Secret-Token": secret},
+        )
+        try:
+            with urlopen(probe, timeout=90) as response:
+                observation = json.load(response)
+        except HTTPError as error:
+            if error.code == 403:
+                sys.exit("Cloudflare /probe HTTP 403: check that TELEGRAM_WEBHOOK_SECRET is deployed on this Worker and matches the value entered.")
+            sys.exit(f"Cloudflare /probe HTTP {error.code}. Check the Worker deployment and Cloudflare Logs.")
+        except URLError as error:
+            sys.exit(f"Could not reach Cloudflare /probe: {error.reason}")
+        except TimeoutError:
+            sys.exit("Cloudflare /probe timed out. Check Cloudflare Logs.")
+        except ValueError:
+            sys.exit("Cloudflare /probe returned an invalid JSON response.")
+        print("Host Instagram probe:", observation)
+        if not observation.get("ok"):
+            sys.exit("Webhook registration stopped: this host did not return any reel with both views and a cover.")
+        if "--probe-only" in sys.argv:
+            return
     token = getpass.getpass("BotFather token: ").strip()
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         sys.exit("Invalid Telegram token format.")

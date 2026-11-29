@@ -1,4 +1,4 @@
-const revision = "cloudflare-clean-v1";
+const revision = "telegram-stage-1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -176,7 +176,7 @@ async function dispatch(env, origin, update) {
     }
   }
   const message = update.message;
-  if (/^\/start(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) return card(env, origin, message.chat.id);
+  if (/^\/start(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) return tg(env, "sendMessage", {chat_id: message.chat.id, text: "سلام 👋 ربات وصل است."});
 }
 
 export {readGrid, dispatch};
