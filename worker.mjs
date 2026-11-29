@@ -1,0 +1,190 @@
+const profile = "https://www.instagram.com/bmepulsetech/reels/";
+const shortcode = /^[\w-]{5,32}$/;
+const waiting = "⏳ در حال بررسی…";
+const reelUrl = code => `https://www.instagram.com/reel/${code}/`;
+const stamp = () => new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+  dateStyle: "short", timeStyle: "short", timeZone: "Asia/Tehran"
+}).format(new Date());
+
+async function readGrid(html) {
+  const cards = new Map();
+  let current;
+  const selector = 'main a[href*="/reel/"]';
+  await new HTMLRewriter()
+    .on(selector, {
+      element(el) {
+        const code = el.getAttribute("href")?.match(/\/reel\/([\w-]+)\/?$/)?.[1];
+        if (!code) return;
+        const card = {code, text: "", cover: null, viewIcon: false};
+        current = card;
+        cards.set(code, card);
+        el.onEndTag(() => { current = undefined; });
+      },
+      text(chunk) {
+        if (current) current.text += chunk.text;
+      }
+    })
+    .on(`${selector} img`, {element(el) {
+      const src = el.getAttribute("src");
+      if (current && src?.startsWith("https://")) current.cover = src;
+    }})
+    .on(`${selector} [aria-label="View Count Icon"]`, {element() {
+      if (current) current.viewIcon = true;
+    }})
+    .transform(new Response(html, {headers: {"content-type": "text/html; charset=utf-8"}})).text();
+  return [...cards.values()].filter(card => card.cover).map(({text, viewIcon, ...card}) => {
+    const found = text.trim().match(/(?:^|\s)([\d,.]+(?:\s?[KMB])?)$/i);
+    const views = found && (viewIcon || found[0].trim() === text.trim()) ? found[1] : null;
+    return {...card, views};
+  });
+}
+
+async function grid(env, origin, force = false) {
+  const key = new Request(new URL("/cache/reels", origin));
+  const cached = await caches.default.match(key);
+  const old = cached ? await cached.json() : null;
+  if (!force && old && Date.now() - old.at < 25000) return old;
+  try {
+    const html = await env.BROWSER.quickAction("content", {
+      url: profile,
+      gotoOptions: {waitUntil: "domcontentloaded", timeout: 9000},
+      waitForSelector: {selector: 'main a[href*="/reel/"] [aria-label="View Count Icon"]', timeout: 6500}
+    });
+    if (!html.ok) throw new Error(`Browser Run HTTP ${html.status}`);
+    const items = await readGrid(await html.text());
+    if (!items.length || !items.some(item => item.views)) throw new Error("No reel cards with views");
+    const value = {items, at: Date.now(), label: stamp()};
+    await caches.default.put(key, Response.json(value, {headers: {"Cache-Control":"max-age=86400"}}));
+    return value;
+  } catch (error) {
+    console.warn("Public grid unavailable", error.message);
+    if (old) return {...old, stale: true};
+    return {items: [], stale: true};
+  }
+}
+
+async function detail(code, origin) {
+  const key = new Request(new URL(`/cache/reel/${code}`, origin));
+  try {
+    const response = await fetch(reelUrl(code), {signal: AbortSignal.timeout(6500)});
+    if (!response.ok) throw new Error("Reel unavailable");
+    let description = "";
+    await new HTMLRewriter().on('meta[property="og:description"]', {element(el) {
+      description = el.getAttribute("content") || "";
+    }}).transform(response).arrayBuffer();
+    const match = description.match(/([\d,.]+) likes?, ([\d,.]+) comments?/i);
+    if (!match) throw new Error("Missing engagement counts");
+    const data = {likes: match[1], comments: match[2], label: stamp()};
+    await caches.default.put(key, Response.json(data, {headers: {"Cache-Control":"max-age=86400"}}));
+    return data;
+  } catch {
+    const old = await caches.default.match(key);
+    return old ? {...await old.json(), stale: true} : {};
+  }
+}
+
+async function tg(env, method, params) {
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(params),
+    signal: AbortSignal.timeout(8000)
+  });
+  const data = await response.json();
+  if (!data.ok && !data.description?.includes("message is not modified")) {
+    throw new Error(`${method}: ${data.error_code}`);
+  }
+}
+
+const cb = (text, callback_data) => ({text, callback_data});
+function buttons(code, previous, next) {
+  const nav = [];
+  if (previous) nav.push(cb("قبلی", `p:${previous}`));
+  if (next) nav.push(cb("بعدی", `p:${next}`));
+  return {inline_keyboard: [
+    [cb("استعلام / به‌روزرسانی", `s:${code}`)],
+    ...(nav.length ? [nav] : []),
+    [{text:"باز کردن ریلز", url: reelUrl(code)}]
+  ]};
+}
+
+async function card(env, origin, chat, message, code) {
+  const data = await grid(env, origin);
+  const items = data.items;
+  if (!items.length) return tg(env, "sendMessage", {chat_id: chat, text:"فهرست ریلز موقتاً در دسترس نیست. /start را دوباره بزن."});
+  const index = Math.max(0, items.findIndex(item => item.code === code));
+  const item = items[index];
+  const caption = `ریلز ${index + 1} از ${items.length}${data.stale ? "\nفهرست آخرین بارگذاری" : ""}`;
+  const target = {chat_id:chat, reply_markup:buttons(item.code, items[index-1]?.code, items[index+1]?.code)};
+  if (message) return tg(env, "editMessageMedia", {...target, message_id:message,
+    media:{type:"photo", media:item.cover, caption}});
+  return tg(env, "sendPhoto", {...target, photo:item.cover, caption});
+}
+
+async function report(env, origin, code, target, markup, showWaiting) {
+  const params = {...target, reply_markup:markup || buttons(code)};
+  if (showWaiting) await tg(env, "editMessageCaption", {...params, caption:waiting}).catch(() => {});
+  const [data, metrics] = await Promise.all([grid(env, origin), detail(code, origin)]);
+  const item = data.items.find(entry => entry.code === code);
+  const line = (label, count, stale, date) => `${label} ${count ?? "در دسترس نیست"}${count && stale ? ` · آخرین ثبت ${date}` : ""}`;
+  const caption = [
+    line("👁 بازدید", item?.views, data.stale, data.label),
+    line("❤️ لایک", metrics.likes, metrics.stale, metrics.label),
+    line("💬 کامنت", metrics.comments, metrics.stale, metrics.label),
+    `🕒 ${stamp()} · تهران`
+  ].join("\n");
+  return tg(env, "editMessageCaption", {...params, caption});
+}
+
+async function dispatch(env, origin, update) {
+  const query = update.inline_query;
+  if (query) {
+    const {items} = await grid(env, origin);
+    const results = items.slice(0, 50).map(({code, cover}) => ({
+      type:"photo", id:code, photo_url:cover, thumbnail_url:cover, caption:waiting, reply_markup:buttons(code)
+    }));
+    return tg(env, "answerInlineQuery", {inline_query_id:query.id, results, cache_time:0, is_personal:true,
+      ...(!results.length ? {button:{text:"فهرست ریلز موقتاً در دسترس نیست", start_parameter:"reels"}} : {})});
+  }
+  const chosen = update.chosen_inline_result;
+  if (chosen?.inline_message_id && shortcode.test(chosen.result_id)) {
+    return report(env, origin, chosen.result_id, {inline_message_id:chosen.inline_message_id});
+  }
+  const callback = update.callback_query;
+  if (callback) {
+    await tg(env, "answerCallbackQuery", {callback_query_id:callback.id}).catch(() => {});
+    const [action, code] = (callback.data || "").split(":");
+    if (!shortcode.test(code || "")) return;
+    const message = callback.message;
+    if (action === "p" && message?.chat) return card(env, origin, message.chat.id, message.message_id, code);
+    if (action === "s") {
+      const target = callback.inline_message_id ? {inline_message_id:callback.inline_message_id} :
+        message?.chat ? {chat_id:message.chat.id, message_id:message.message_id} : null;
+      if (target) return report(env, origin, code, target, message?.reply_markup, true);
+    }
+  }
+  const message = update.message;
+  if (/^\/start(?:@tsgerambot)?(?:\s|$)/i.test(message?.text || "")) return card(env, origin, message.chat.id);
+}
+
+export {readGrid, dispatch};
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/") return Response.json({ok:true, bot:"tsgerambot"});
+    if (request.method !== "POST" || !["/probe", "/webhook"].includes(url.pathname)) return new Response(null, {status:404});
+    if (!env.TELEGRAM_WEBHOOK_SECRET || request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) {
+      return new Response(null, {status:403});
+    }
+    if (url.pathname === "/probe") {
+      const data = await grid(env, url.origin, true);
+      const sample = data.items.find(item => item.views);
+      return Response.json({ok:!!sample && !data.stale, reels:data.items.length,
+        sample:sample && {code:sample.code, views:sample.views}});
+    }
+    if (!env.TELEGRAM_BOT_TOKEN) return new Response(null, {status:503});
+    let update;
+    try { update = await request.json(); }
+    catch { return new Response(null, {status:400}); }
+    ctx.waitUntil(dispatch(env, url.origin, update).catch(error => console.warn("Telegram update", error.name, /^\w+: \d+$/.test(error.message) ? error.message : "")));
+    return Response.json({ok:true});
+  }
+};

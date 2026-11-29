@@ -28,15 +28,9 @@ def main():
     address = urlsplit(url)
     if address.scheme != "https" or not address.hostname or address.path != "/webhook":
         sys.exit("Enter the public HTTPS endpoint ending in /webhook.")
-    token = getpass.getpass("BotFather token: ").strip()
     secret = getpass.getpass("TELEGRAM_WEBHOOK_SECRET: ").strip()
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
-        sys.exit("Invalid Telegram token format.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret):
         sys.exit("Invalid webhook secret format.")
-    identity = telegram(token, "getMe", {}).get("result", {})
-    if identity.get("id") != 9240941585 or identity.get("username", "").lower() != "tsgerambot":
-        sys.exit("This token does not belong to @tsgerambot.")
     probe = Request(
         f"{address.scheme}://{address.netloc}/probe",
         data=b"",
@@ -50,6 +44,14 @@ def main():
     print("Host Instagram probe:", observation)
     if not observation.get("ok"):
         sys.exit("Webhook registration stopped: this host did not return any reel with both views and a cover.")
+    if "--probe-only" in sys.argv:
+        return
+    token = getpass.getpass("BotFather token: ").strip()
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        sys.exit("Invalid Telegram token format.")
+    identity = telegram(token, "getMe", {}).get("result", {})
+    if identity.get("id") != 9240941585 or identity.get("username", "").lower() != "tsgerambot":
+        sys.exit("This token does not belong to @tsgerambot.")
     result = telegram(token, "setWebhook", {
         "url": url,
         "secret_token": secret,
