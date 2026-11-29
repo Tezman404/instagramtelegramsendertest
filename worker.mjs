@@ -1,4 +1,4 @@
-const revision = "telegram-reel-session-v1";
+const revision = "telegram-reel-redirect-v1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -81,15 +81,32 @@ async function detail(code, origin, cookie) {
   const key = new Request(new URL(`/cache/reel/${code}`, origin));
   const diagnostic = {status:null, description:false, image:false, counts:false, error:null};
   try {
-    const response = await fetch(reelUrl(code), {
-      signal: AbortSignal.timeout(6500),
-      ...(cookie ? {headers: {Cookie: cookie}, redirect: "manual"} : {})
-    });
+    const start = new URL(reelUrl(code));
+    const options = cookie ? {headers: {Cookie: cookie}, redirect: "manual"} : {};
+    const request = url => fetch(url, {...options, signal: AbortSignal.timeout(6500)});
+    let response = await request(start);
+    const redirects = [301, 302, 303, 307, 308];
+    const describeRedirect = (result, base) => {
+      const location = redirects.includes(result.status) ? result.headers.get("Location") : null;
+      const target = location ? new URL(location, base) :
+        result.redirected ? new URL(result.url) : null;
+      if (target) {
+        diagnostic.redirectTarget = (target.hostname + target.pathname).slice(0, 140);
+        diagnostic.loginRedirect = /^\/(?:accounts\/(?:login|onetap)|challenge|checkpoint)(?:\/|$)/i.test(target.pathname);
+      }
+      return target;
+    };
     diagnostic.status = response.status;
-    const location = response.headers.get("Location");
-    const target = location ? new URL(location, reelUrl(code)) :
-      response.redirected ? new URL(response.url) : null;
-    diagnostic.loginRedirect = target ? /^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/i.test(target.pathname) : false;
+    const target = describeRedirect(response, start);
+    const sameReel = target?.pathname.match(/^\/(?:[\w.]+\/)?reels?\/([\w-]+)\/?$/)?.[1] === code;
+    if (cookie && redirects.includes(response.status) && sameReel &&
+        target.origin === start.origin && !target.username && !target.password &&
+        target.pathname !== start.pathname) {
+      diagnostic.initialStatus = response.status;
+      response = await request(new URL(target.pathname, start));
+      diagnostic.status = response.status;
+      describeRedirect(response, target);
+    }
     if (!response.ok) {
       diagnostic.error = "http_error";
       throw new Error("Reel unavailable");
@@ -196,6 +213,7 @@ async function testReel(env, origin, chat) {
     `🕒 زمان بررسی ${stamp()} · تهران`,
     reelUrl(code),
     `🔎 صفحهٔ پست · HTTP ${debug.status ?? "بدون پاسخ"} · og:description ${yesNo(debug.description)} · og:image ${yesNo(debug.image)}`,
+    debug.redirectTarget ? `↪ مقصد انتقال ${debug.redirectTarget}${debug.initialStatus ? ` · پاسخ اولیه ${debug.initialStatus}` : ""}` : null,
     debug.loginRedirect ? "نشست اینستاگرام نیاز به ورود یا تأیید مجدد دارد." : null,
     `آمار در متادیتا ${yesNo(debug.counts)} · انتقال به ورود ${debug.loginRedirect ? "بله" : "خیر"}`,
     `لینک‌های تب ریلز ${gridLinks}${debug.error ? ` · خطا ${debug.error}` : ""}`
