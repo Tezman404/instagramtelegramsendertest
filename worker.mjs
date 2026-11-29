@@ -1,4 +1,4 @@
-const revision = "telegram-stage-2";
+const revision = "telegram-reel-diagnostic-v1";
 const profile = "https://www.instagram.com/bmepulsetech/reels/";
 const shortcode = /^[\w-]{5,32}$/;
 const waiting = "⏳ در حال بررسی…";
@@ -79,9 +79,15 @@ async function grid(env, origin, force = false) {
 
 async function detail(code, origin) {
   const key = new Request(new URL(`/cache/reel/${code}`, origin));
+  const diagnostic = {status:null, description:false, image:false, counts:false, error:null};
   try {
     const response = await fetch(reelUrl(code), {signal: AbortSignal.timeout(6500)});
-    if (!response.ok) throw new Error("Reel unavailable");
+    diagnostic.status = response.status;
+    diagnostic.loginRedirect = response.redirected && new URL(response.url).pathname.startsWith("/accounts/login");
+    if (!response.ok) {
+      diagnostic.error = "http_error";
+      throw new Error("Reel unavailable");
+    }
     let description = "";
     let cover = null;
     await new HTMLRewriter()
@@ -94,13 +100,20 @@ async function detail(code, origin) {
       }})
       .transform(response).arrayBuffer();
     const match = description.match(/([\d,.]+) likes?, ([\d,.]+) comments?/i);
-    if (!match && !cover) throw new Error("Missing post metadata");
+    diagnostic.description = Boolean(description);
+    diagnostic.image = Boolean(cover);
+    diagnostic.counts = Boolean(match);
+    if (!match && !cover) {
+      diagnostic.error = "missing_metadata";
+      throw new Error("Missing post metadata");
+    }
     const data = {likes: match?.[1], comments: match?.[2], cover, label: stamp()};
     await caches.default.put(key, Response.json(data, {headers: {"Cache-Control":"max-age=86400"}}));
-    return data;
-  } catch {
-    const old = await caches.default.match(key);
-    return old ? {...await old.json(), stale: true} : {};
+    return {...data, diagnostic};
+  } catch (error) {
+    diagnostic.error ??= error.name;
+    const old = await caches.default.match(key).catch(() => null);
+    return {...(old ? {...await old.json(), stale:true} : {}), diagnostic};
   }
 }
 
@@ -163,13 +176,19 @@ async function testReel(env, origin, chat) {
   const item = list.items.find(entry => entry.code === code);
   const count = (value, source) => value == null ? "در دسترس نیست" :
     source.stale ? `${value} · آخرین ثبت ${source.label}` : value;
+  const debug = post.diagnostic || {};
+  const yesNo = value => value ? "دارد" : "ندارد";
+  const gridLinks = list.diagnostic?.reelLinks ?? (list.items.length || "نامشخص");
   const caption = [
     "تست ریلز آموزش IMED",
     `👁 بازدید ${count(item?.views, list)}`,
     `❤️ لایک ${count(post.likes, post)}`,
     `💬 کامنت ${count(post.comments, post)}`,
     `🕒 زمان بررسی ${stamp()} · تهران`,
-    reelUrl(code)
+    reelUrl(code),
+    `🔎 صفحهٔ پست · HTTP ${debug.status ?? "بدون پاسخ"} · og:description ${yesNo(debug.description)} · og:image ${yesNo(debug.image)}`,
+    `آمار در متادیتا ${yesNo(debug.counts)} · انتقال به ورود ${debug.loginRedirect ? "بله" : "خیر"}`,
+    `لینک‌های تب ریلز ${gridLinks}${debug.error ? ` · خطا ${debug.error}` : ""}`
   ].join("\n");
   const cover = post.cover || item?.cover;
   if (cover) {
