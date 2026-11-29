@@ -1,4 +1,4 @@
-const revision = "telegram-reels-bypass429-v5";
+const revision = "telegram-reels-auth-v6";
 const username = "bmepulsetech";
 const defaultReelCode = "DgVDf0so3jU";
 const shortcode = /^[\w-]{5,32}$/;
@@ -17,9 +17,14 @@ function baseHeaders(cookie, referer = "https://www.instagram.com/") {
     "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
     "X-IG-App-ID": IG_APP_ID,
+    "X-IG-WWW-Claim": "0",
+    "X-ASBD-ID": "129477",
     "X-Requested-With": "XMLHttpRequest",
     "Origin": "https://www.instagram.com",
-    "Referer": referer
+    "Referer": referer,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin"
   };
   if (cookie) {
     headers["Cookie"] = cookie;
@@ -29,9 +34,9 @@ function baseHeaders(cookie, referer = "https://www.instagram.com/") {
   return headers;
 }
 
-// ۱. دریافت اطلاعات از صفحه تکی ریلز (که HTTP 200 می‌دهد) + استخراج ویو و user_id پیج
+// ۱. دریافت اطلاعات از صفحه تکی ریلز + استخراج ویو و user_id پیج
 async function detail(code, origin, cookie) {
-  const key = new Request(new URL(`/cache/reel_v5/${code}`, origin));
+  const key = new Request(new URL(`/cache/reel_v6/${code}`, origin));
   const diagnostic = { status: null, description: false, image: false, counts: false, error: null };
 
   try {
@@ -56,7 +61,6 @@ async function detail(code, origin, cookie) {
 
     const html = await response.text();
 
-    // استخراج متادیتا (لایک، کامنت، کاور)
     let description = "";
     let cover = null;
     await new HTMLRewriter()
@@ -77,11 +81,9 @@ async function detail(code, origin, cookie) {
     diagnostic.image = Boolean(cover);
     diagnostic.counts = Boolean(match);
 
-    // استخراج تعداد ویو از اسکریپت‌های داخل صفحه ریلز
     const viewMatch = html.match(/"(?:play_count|video_view_count|view_count)"\s*:\s*(\d+)/);
     const views = viewMatch ? Number(viewMatch[1]) : null;
 
-    // استخراج آیدی عددی صاحب پیج از داخل همین صفحه ریلز (بدون نیاز به باز کردن صفحه پروفایل!)
     const ownerMatch =
       html.match(/"owner":\{"id":"(\d+)"/) ||
       html.match(/"user":\{"pk":"?(\d+)"?/) ||
@@ -108,47 +110,38 @@ async function detail(code, origin, cookie) {
   }
 }
 
-// ۲. دریافت تعداد کل پست‌ها و لیست تب ریلزها مستقیماً با API (بدون باز کردن صفحه پروفایل 429)
+// ۲. دریافت تب ریلزها و تعداد کل پست‌ها
 async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
-  const key = new Request(new URL("/cache/reels_tab_v5", origin));
+  const key = new Request(new URL("/cache/reels_tab_v6", origin));
   const cached = await caches.default.match(key);
   const old = cached ? await cached.json() : null;
   if (!force && old && Date.now() - old.at < 45000) return old;
 
   const cookie = env.INSTAGRAM_COOKIE?.trim();
-  const diagnostic = { status: null, userInfoStatus: null, error: null, userId: knownOwnerId || old?.userId || null };
+  const hasSession = /sessionid=[^;]+/.test(cookie || "");
+  const hasCsrf = /csrftoken=[^;]+/.test(cookie || "");
+  const diagnostic = {
+    status: null,
+    error: null,
+    userId: knownOwnerId || old?.userId || null,
+    cookieCheck: `session:${hasSession ? "OK" : "NO"},csrf:${hasCsrf ? "OK" : "NO"}`
+  };
 
   try {
-    // اگر userId نداریم، از ریلز پیش‌فرض که HTTP 200 می‌دهد استخراج می‌کنیم
     let userId = diagnostic.userId;
     if (!userId) {
       const samplePost = await detail(defaultReelCode, origin, cookie);
       userId = samplePost.ownerId;
       diagnostic.userId = userId;
     }
-    if (!userId) throw new Error("Owner ID not found in reel HTML");
+    if (!userId) throw new Error("Owner ID not found");
 
-    // دریافت تعداد کل پست‌های پیج از API سبک اطلاعات کاربر
-    let totalPosts = old?.totalPosts ?? null;
-    try {
-      const userRes = await fetch(`https://www.instagram.com/api/v1/users/${userId}/info/`, {
-        headers: baseHeaders(cookie),
-        signal: AbortSignal.timeout(6000)
-      });
-      diagnostic.userInfoStatus = userRes.status;
-      if (userRes.ok) {
-        const userJson = await userRes.json();
-        if (userJson?.user?.media_count != null) {
-          totalPosts = userJson.user.media_count;
-        }
-      }
-    } catch {}
-
-    // دریافت لیست ریلزهای تب ریلز (شامل ویو، لایک، کامنت و شماره ریلز)
     let items = [];
+    let totalPosts = old?.totalPosts ?? null;
     let maxId = null;
     let pageCount = 0;
 
+    // دریافت لیست تب ریلز از اندپوینت Clips
     while (pageCount < 3) {
       const body = new URLSearchParams({
         target_user_id: userId,
@@ -160,7 +153,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       const res = await fetch("https://www.instagram.com/api/v1/clips/user/", {
         method: "POST",
         headers: {
-          ...baseHeaders(cookie),
+          ...baseHeaders(cookie, `https://www.instagram.com/${username}/reels/`),
           "Content-Type": "application/x-www-form-urlencoded"
         },
         body: body.toString(),
@@ -168,6 +161,9 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       });
 
       diagnostic.status = res.status;
+      if (res.status === 401) {
+        throw new Error(`Clips API 401 (${diagnostic.cookieCheck} - کوکی منقضی یا ناقص است)`);
+      }
       if (!res.ok) throw new Error(`Clips API HTTP ${res.status}`);
 
       const json = await res.json();
@@ -176,6 +172,10 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       for (const entry of rawItems) {
         const media = entry.media || entry;
         if (!media?.code) continue;
+        // اگر تعداد کل پست‌ها داخل آبجکت user بود همان‌جا برمی‌داریم
+        if (totalPosts == null && media.user?.media_count != null) {
+          totalPosts = media.user.media_count;
+        }
         items.push({
           code: media.code,
           index: items.length + 1,
@@ -192,6 +192,20 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
       pageCount++;
     }
 
+    // اگر تعداد کل پست‌ها هنوز مشخص نشده، از فید کاربر می‌گیریم
+    if (totalPosts == null) {
+      try {
+        const feedRes = await fetch(`https://www.instagram.com/api/v1/feed/user/${userId}/?count=1`, {
+          headers: baseHeaders(cookie),
+          signal: AbortSignal.timeout(6000)
+        });
+        if (feedRes.ok) {
+          const feedJson = await feedRes.json();
+          totalPosts = feedJson?.user?.media_count ?? feedJson?.num_results ?? null;
+        }
+      } catch {}
+    }
+
     const value = {
       items,
       userId,
@@ -206,7 +220,7 @@ async function fetchReelsTab(env, origin, force = false, knownOwnerId = null) {
     }));
     return value;
   } catch (error) {
-    diagnostic.error = error.message.slice(0, 80);
+    diagnostic.error = error.message.slice(0, 90);
     return { ...(old || { items: [], totalPosts: null }), stale: true, diagnostic };
   }
 }
@@ -298,7 +312,6 @@ async function testReel(env, origin, chat) {
   const cookie = env.INSTAGRAM_COOKIE?.trim();
   if (!cookie) return tg(env, "sendMessage", { chat_id: chat, text: "کوکی نشست اینستاگرام تنظیم نشده." });
 
-  // ابتدا صفحه ریلز را می‌خوانیم تا هم آمارش را بگیریم و هم ownerId را برای تب ریلز به دست آوریم
   const post = await detail(code, origin, cookie);
   const reels = await fetchReelsTab(env, origin, true, post.ownerId);
 
@@ -325,7 +338,7 @@ async function testReel(env, origin, chat) {
     `💬 کامنت: ${formatNumber(comments)}`,
     `🕒 زمان بررسی: ${stamp()} · تهران`,
     reelUrl(code),
-    `🔎 پست: HTTP ${debug.status ?? "-"} · تب ریلز: HTTP ${rDebug.status ?? "-"} · پروفایل API: HTTP ${rDebug.userInfoStatus ?? "-"}`,
+    `🔎 پست: HTTP ${debug.status ?? "-"} · تب ریلز: HTTP ${rDebug.status ?? "-"}`,
     rDebug.error ? `⚠️ خطای تب ریلز: ${rDebug.error}` : null,
     debug.error ? `⚠️ خطای پست: ${debug.error}` : null
   ].filter(Boolean).join("\n");
